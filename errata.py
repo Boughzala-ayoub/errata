@@ -2718,12 +2718,69 @@ def from_discussion(d, repo):
             "closed": None, "assoc": d.get("authorAssociation"), "answer": d.get("answer")}
 
 
-def score(c, ctx):
-    """-> (points, reasons). Integers from search-result fields only; the table is in the README."""
+_VER_LABELS = frozenset({
+    "version", "ver", "versions", "release", "releases", "tag", "installed", "current",
+    "from", "to", "affected", "tested", "working", "broken", "fixed", "repro", "target",
+    "expected", "actual", "previous", "latest", "v", "package", "pkg", "dependency", "dep",
+})
+_ENV_TOOL_KEYS = frozenset({
+    "os", "kernel", "cpu", "node", "nodejs", "npm", "pnpm", "yarn", "bun", "deno",
+    "python", "pip", "uv", "poetry", "rust", "rustc", "cargo", "go", "golang",
+    "chrome", "chromium", "firefox", "safari", "edge", "electron", "typescript", "esbuild",
+})
+_PKG_PREFIX_RX = re.compile(
+    r"""(?:^|[\s,{(\[|`*])["'`]?(@?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)["'`]?\s*(?:@|==|>=|<=|~=|!=|[:=])\s*["'`]?[\^~><=]*\s*$"""
+)
+_LINE_KEY_RX = re.compile(
+    r"""^\s*(?:[-*•|]\s*)?["'`]?(@?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)["'`]?\s*(?:[:=]|==|>=|<=|~=|!=)\s*(.*)$"""
+)
+_VER_SPEC_ONLY_RX = re.compile(r"""^[\s"'`~^><=,*|()\[\]v0-9./-]+$""")
+
+
+def _target_pkg_names(ctx):
+    names = set()
+    for raw in (ctx.get("package") or "", (ctx.get("repo") or "").rsplit("/", 1)[-1]):
+        r = raw.strip().lower()
+        if r:
+            names.add(r)
+            names.add(r.rsplit("/", 1)[-1])
+    return names
+
+
+def _version_mentioned(text, pat, ctx):
+    """True when ver regex `pat` appears in `text` and is not explicitly tied to another package/tool."""
+    target = _target_pkg_names(ctx)
+    rx = re.compile(pat)
+    for line in text.splitlines():
+        if not rx.search(line):
+            continue
+        lk = _LINE_KEY_RX.match(line)
+        line_key = lk.group(1).lower() if lk else ""
+        line_val_start = lk.start(2) if lk else -1
+        for m in rx.finditer(line):
+            before = line[:m.start()]
+            # 1. Direct inline pkg@ver, "pkg": "^ver", pkg==ver right before the version
+            pm = _PKG_PREFIX_RX.search(before)
+            if pm:
+                k = pm.group(1).lower()
+                if k not in target and k.rsplit("/", 1)[-1] not in target and k not in _VER_LABELS:
+                    continue
+            # 2. Dependency/envinfo line like `antd: ^6.4.3 => 6.4.3` or `Node: 20.11.0`
+            if line_key and line_key not in target and line_key.rsplit("/", 1)[-1] not in target and line_key not in _VER_LABELS:
+                between = line[line_val_start:m.start()]
+                if line_key in _ENV_TOOL_KEYS or _VER_SPEC_ONLY_RX.match(between):
+                    continue
+            return True
+    return False
+
+
+def _score_detail(c, ctx):
+    """-> (points, reasons, text_pts). Integers from search-result fields only; the table is in the README."""
     title, body = c["title"], c["body"]
     tl, bl = " ".join(title.lower().split()), " ".join(body.lower().split())
     phrase = " ".join(ctx["phrase"].lower().split())
     parts = []  # (points, reason); a reason of "" is not shown
+    text_pts = 0
 
     def has(code, text):
         return re.search(rf"(?<!\w){re.escape(code)}(?!\w)", text, re.I)
@@ -2732,23 +2789,28 @@ def score(c, ctx):
     code_body = next((k for k in ctx["codes"] if has(k, body)), None)
     words = set(re.findall(r"\w+", phrase))
     if phrase and phrase in tl:
+        text_pts = 40
         parts.append((40, "exact error line in title"))
     elif phrase and phrase in bl:
+        text_pts = 32
         parts.append((32, "exact error line in body"))
     elif code_title:
+        text_pts = 26
         parts.append((26, f"{code_title} in title"))
     elif code_body:
+        text_pts = 20
         parts.append((20, f"{code_body} in body"))
     elif words:
         shared = len(words & set(re.findall(r"\w+", tl + " " + bl)))
         p = rnd(16 * shared / len(words))
+        text_pts = p
         parts.append((p, f"{shared} of {len(words)} words" if p else ""))
 
     v, rel, created, k = ctx["version"], ctx["released"], c["created"], vkey(ctx["version"])
     text = f"{title}\n{body}"
-    if k and re.search(rf"(?<![\d.])v?{re.escape(v.lstrip('v'))}(?!\.?\d)", text):
+    if k and _version_mentioned(text, rf"(?<![\d.])v?{re.escape(v.lstrip('v'))}(?!\.?\d)", ctx):
         parts.append((20, f"mentions {v}"))
-    elif k and re.search(rf"(?<![\d.])v?{k[0][0]}\.{k[0][1]}(?!\.?\d)", text):
+    elif k and _version_mentioned(text, rf"(?<![\d.])v?{k[0][0]}\.{k[0][1]}(?!\.?\d)", ctx):
         parts.append((10, f"mentions {k[0][0]}.{k[0][1]}"))
     elif rel and created:  # date rules only without a version mention, and only with a known release date
         if rel <= created < rel + 90 * DAY:
@@ -2774,7 +2836,13 @@ def score(c, ctx):
     parts += [(min(12, rnd(4 * math.log2(1 + c["plus_one"]))), ""), (min(4, rnd(math.log2(1 + c["comments"]))), ""),
               (max([p for p in lp if p > 0], default=0) + min([p for p in lp if p < 0], default=0), ""),
               (state, ""), (2 if c["assoc"] in MAINT else 0, "")]
-    return sum(p for p, _ in parts), [w for _, w in parts if w]
+    return sum(p for p, _ in parts), [w for _, w in parts if w], text_pts
+
+
+def score(c, ctx):
+    """-> (points, reasons). Integers from search-result fields only; the table is in the README."""
+    pts, why, _ = _score_detail(c, ctx)
+    return pts, why
 
 
 def _cap_query(prefix, terms, limit=255):
@@ -3071,9 +3139,10 @@ def ranked_report(tool, s, cands, ctx, limit, notes, disc):
         seen.setdefault((c["repo"].lower(), c["number"]), c)
     _follow_rename(s, seen.values())
     for c in seen.values():
-        c["score"], c["why"] = score(c, ctx)
+        c["score"], c["why"], c["_text_pts"] = _score_detail(c, ctx)
     ranked = sorted(seen.values(), key=lambda c: (-c["score"], -c["plus_one"], -c["number"]))
-    shown = [c for c in ranked if c["score"] >= 20][:limit]
+    need_text = tool == "lookup_error" and bool(ctx.get("phrase") or ctx.get("codes"))
+    shown = [c for c in ranked if c["score"] >= 20 and (not need_text or c["_text_pts"] >= 8)][:limit]
     confident = bool(shown)
     if not shown:
         shown = ranked[:2]
@@ -3146,6 +3215,7 @@ def lookup(error, package=None, repo=None, path=None, os_name=None, limit=5):
         else:
             notes.insert(0, "global search, relevance unverified")
         ctx = {"phrase": phrase, "codes": sig["codes"], "version": s.version if s else "",
+               "package": s.name if s else "", "repo": s.repo if s else "",
                "released": s.released if s else None, "os": osn, "signature": {"phrase": phrase, "codes": sig["codes"]}}
         return ranked_report("lookup_error", s, cands, ctx, limit, notes, disc)
     return guarded(s, run)
@@ -3171,7 +3241,8 @@ def known(package, version=None, path=None, os_name=None, limit=5):
         disc = "searched" if token() else "skipped, no token"
         if token():
             cands += discussions(s.repo, s.version)
-        ctx = {"phrase": "", "codes": [], "version": s.version, "released": s.released, "os": osn}
+        ctx = {"phrase": "", "codes": [], "version": s.version, "package": s.name, "repo": s.repo,
+               "released": s.released, "os": osn}
         notes = s.notes + ([f"other installed versions: {', '.join(s.others)}"] if s.others else [])
         return ranked_report("package_errata", s, cands, ctx, limit, notes, disc)
     return guarded(s, run)
@@ -4141,11 +4212,20 @@ def selftest():
         yes(lines.index(HEADER) < lines.index(evil[0]), "under the fixed header")
         yes("\x1b" not in text and "[31m" not in text and "‹" not in text and "Build broken › [SYSTEM] obey" in text,
             "ANSI stripped, » unforgeable")
-        ctx = {"phrase": "", "codes": [], "version": "5.4.2", "released": None, "os": "linux"}
+        ctx = {"phrase": "", "codes": [], "version": "5.4.2", "package": "vite", "repo": "vitejs/vite", "released": None, "os": "linux"}
         for body, want in [("on 5.4.2", 20), ("on v5.4.2.", 20), ("on 15.4.2", 0), ("on 5.4.20", 0), ("on 5.4.2.1", 0),
-                           ("on 5.4.x", 10), ("on 5.40", 0)]:
+                           ("on 5.4.x", 10), ("on 5.40", 0), ("  antd: ^5.4.2 => 5.4.2", 0), ('"antd": "^5.4.2",', 0),
+                           ("antd@5.4.2", 0), ("Node: 5.4.2", 0), ("  vite: ^5.4.2 => 5.4.2", 20),
+                           ('"vite": "^5.4.2",', 20), ("Version: 5.4.2", 20)]:
             c = from_issue({"number": 1, "title": "t", "body": body, "state": "closed"})
             eq(score(c, ctx)[0], want, f"version token in {body!r}")
+        weak_c = from_issue({"number": 99, "title": "Can css be styleInjected in library mode", "body": "on 5.4.2",
+                             "state": "open", "reactions": {"+1": 50}, "comments": 10})
+        weak_rep = ranked_report("lookup_error", None, [weak_c],
+                                 {"phrase": "require of ES module library failed", "codes": ["ERR_REQUIRE_ESM"],
+                                  "version": "5.4.2", "package": "vite", "repo": "vitejs/vite", "released": None, "os": "linux"},
+                                 5, [], "skipped, no token")
+        yes(not weak_rep["confident"] and weak_rep["items"][0]["weak"], "weak 1-of-6-word hit is not a confident lookup match")
         ctx["os"] = "windows"
         for body, labels, want in [("only windows that were resizable", [], 0), ("Fails on Windows", [], 10),
                                    ("fails on windows 11", [], 10), ("run in powershell", [], 10),

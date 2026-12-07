@@ -3,7 +3,7 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "errata"
+name = "errata-cli"
 version = "0.1.0"
 description = "Version-aware dependency bug, breaking-change, and maintainer-workaround lookup. Single-file CLI + MCP server, zero dependencies."
 readme = "README.md"
